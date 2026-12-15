@@ -1,0 +1,432 @@
+/*
+  JagaPulih - ESP32
+  Tahap 2: WiFi -> Supabase (heartbeat) + deteksi jatuh MPU6050
+           + ALARM OBAT (ambil jadwal dari Supabase, buzzer, tombol konfirmasi, batas 5 menit).
+  Tanpa baterai (daya USB).
+
+  Wiring:
+    MPU6050  VCC -> 3V3 | GND -> GND | SDA -> GPIO21 | SCL -> GPIO22
+    Buzzer 3V  (+) -> resistor 100 ohm -> GPIO14 | (-) -> GND
+    Tombol konfirmasi obat: satu kaki GPIO27, kaki lain GND
+      (belum punya tombol? sentuhkan kabel jumper dari GPIO27 ke GND sebentar)
+
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <math.h>
+#include <time.h>
+
+// ================= ISI BAGIAN INI =================
+const char* WIFI_SSID     = "Semangka.24";
+const char* WIFI_PASS     = "11223344";
+const char* SUPABASE_URL  = "https://shpoivcrxwsmmdwyszif.supabase.co";
+const char* SUPABASE_KEY  = "sb_publishable_guv0p-T3c1lgpecJhAvQAA_I72igXI-";
+const char* DEVICE_ID_STR = "esp32_pasien_01";
+const long  TZ_OFFSET_SEC = 7 * 3600;   // WIB = UTC+7 (WITA 8, WIT 9)
+// ==================================================
+
+// Pin
+const int PIN_BUZZER = 14;
+const int PIN_BUTTON = 27;
+const int PIN_SDA    = 21;
+const int PIN_SCL    = 22;
+uint8_t MPU_ADDR = 0x68;  // otomatis coba 0x69 kalau 0x68 tidak ada
+
+// Deteksi jatuh
+const float IMPACT_G            = 2.5;
+const float TILT_DEG            = 60.0;
+const bool  REQUIRE_TILT        = true;   // false = cukup benturan saja (tes cepat)
+const unsigned long SAMPLE_MS   = 50;
+const unsigned long SETTLE_MS   = 1000;
+const unsigned long COOLDOWN_MS = 15000;
+
+// Jaringan
+const unsigned long HEARTBEAT_MS        = 5000;
+const unsigned long SCHEDULE_REFRESH_MS = 30000;  // ambil jadwal baru tiap 30 detik
+
+// Alarm obat
+const unsigned long ALARM_TIMEOUT_MS = 300000UL;  // 5 menit
+
+// ---------- status bersama antar task ----------
+volatile bool fallPending = false;
+volatile int  pendingMed  = 0;   // 0 tidak ada, 1 alarm mulai, 2 obat diminum, 3 terlambat
+
+volatile int schedHour[16];
+volatile int schedMin[16];
+volatile int schedCount = 0;
+
+// Arah "tegak" hasil kalibrasi
+float ux = 0, uy = 0, uz = 1;
+
+// ---------- buzzer ----------
+void beep(int ms) {
+  digitalWrite(PIN_BUZZER, HIGH);
+  delay(ms);
+  digitalWrite(PIN_BUZZER, LOW);
+}
+
+void beepTimes(int n, int onMs, int offMs) {
+  for (int i = 0; i < n; i++) {
+    beep(onMs);
+    if (i < n - 1) delay(offMs);
+  }
+}
+
+// ---------- MPU6050 (tanpa library) ----------
+void mpuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+bool readAccel(float &ax, float &ay, float &az) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)MPU_ADDR, 6) != 6) return false;
+
+  int16_t x, y, z;
+  uint8_t hi, lo;
+  hi = Wire.read(); lo = Wire.read(); x = (int16_t)((hi << 8) | lo);
+  hi = Wire.read(); lo = Wire.read(); y = (int16_t)((hi << 8) | lo);
+  hi = Wire.read(); lo = Wire.read(); z = (int16_t)((hi << 8) | lo);
+
+  ax = x / 4096.0f;  // rentang +-8G
+  ay = y / 4096.0f;
+  az = z / 4096.0f;
+  return true;
+}
+
+void calibrateUpright() {
+  Serial.println("Kalibrasi 2 detik: tahan alat diam di posisi pakai normal...");
+  float sx = 0, sy = 0, sz = 0;
+  int n = 0;
+  unsigned long t0 = millis();
+  while (millis() - t0 < 2000) {
+    float ax, ay, az;
+    if (readAccel(ax, ay, az)) {
+      sx += ax; sy += ay; sz += az; n++;
+    }
+    delay(20);
+  }
+  if (n == 0) return;
+  sx /= n; sy /= n; sz /= n;
+  float len = sqrtf(sx * sx + sy * sy + sz * sz);
+  if (len < 0.1f) return;
+  ux = sx / len; uy = sy / len; uz = sz / len;
+  Serial.printf("Tegak: %.2f %.2f %.2f\n", ux, uy, uz);
+}
+
+float tiltAngleDeg(float ax, float ay, float az) {
+  float len = sqrtf(ax * ax + ay * ay + az * az);
+  if (len < 0.1f) return 0;
+  float c = (ax * ux + ay * uy + az * uz) / len;
+  if (c > 1) c = 1;
+  if (c < -1) c = -1;
+  return acosf(c) * 180.0f / PI;
+}
+
+// ---------- Supabase ----------
+// Timestamp UTC (format ISO) untuk disimpan di database
+String isoNow() {
+  time_t t = time(nullptr);
+  if (t < 1700000000) return "";  // waktu belum sinkron
+  struct tm g;
+  gmtime_r(&t, &g);
+  char b[30];
+  strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%SZ", &g);
+  return String(b);
+}
+
+void addAuthHeaders(HTTPClient &http) {
+  http.addHeader("apikey", SUPABASE_KEY);
+  if (String(SUPABASE_KEY).startsWith("eyJ")) {  // key lama (JWT)
+    http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
+  }
+}
+
+bool patchStatus(const String &body) {
+  WiFiClientSecure client;
+  client.setInsecure();  // cukup untuk prototipe
+  HTTPClient http;
+
+  String url = String(SUPABASE_URL) + "/rest/v1/device_status?device_id=eq." + DEVICE_ID_STR;
+  if (!http.begin(client, url)) return false;
+
+  addAuthHeaders(http);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Prefer", "return=minimal");
+
+  int code = http.PATCH(body);
+  http.end();
+  Serial.printf("PATCH %s -> %d\n", body.c_str(), code);
+  return code >= 200 && code < 300;
+}
+
+// Ambil jadwal obat aktif milik perangkat ini
+void fetchSchedules() {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+
+  String url = String(SUPABASE_URL) +
+               "/rest/v1/medication_schedules?select=hour,minute&is_enabled=eq.true&device_id=eq." +
+               DEVICE_ID_STR;
+  if (!http.begin(client, url)) return;
+  addAuthHeaders(http);
+
+  int code = http.GET();
+  if (code == 200) {
+    String p = http.getString();
+    int h[16], m[16];
+    int n = 0, pos = 0;
+    while (n < 16) {
+      int s = p.indexOf('{', pos);
+      if (s < 0) break;
+      int e = p.indexOf('}', s);
+      if (e < 0) break;
+      String obj = p.substring(s, e);
+      int hi = obj.indexOf("\"hour\":");
+      int mi = obj.indexOf("\"minute\":");
+      if (hi >= 0 && mi >= 0) {
+        h[n] = obj.substring(hi + 7).toInt();
+        m[n] = obj.substring(mi + 9).toInt();
+        n++;
+      }
+      pos = e + 1;
+    }
+    for (int i = 0; i < n; i++) {
+      schedHour[i] = h[i];
+      schedMin[i]  = m[i];
+    }
+    schedCount = n;
+    Serial.printf("Jadwal obat: %d buah\n", n);
+    for (int i = 0; i < n; i++) Serial.printf("  %02d:%02d\n", h[i], m[i]);
+  } else {
+    Serial.printf("GET jadwal -> %d\n", code);
+  }
+  http.end();
+}
+
+void netTask(void *) {
+  unsigned long lastBeat = 0, lastFetch = 0;
+  bool firstBeat = true, firstFetch = true;
+
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      vTaskDelay(3000 / portTICK_PERIOD_MS);  // ESP32 sambung ulang otomatis
+      continue;
+    }
+
+    // 1. jatuh
+    if (fallPending) {
+      if (patchStatus("{\"fall_detected\":true}")) fallPending = false;
+    }
+
+    // 2. status alarm obat
+    int pm = pendingMed;
+    if (pm != 0) {
+      String ts = isoNow();
+      String body = "";
+      if (pm == 1) {
+        body = "{\"med_alarm_active\":true,\"med_overdue_alert\":false}";
+      } else if (pm == 2 && ts.length() > 0) {
+        body = "{\"med_alarm_active\":false,\"med_overdue_alert\":false,\"last_med_taken_at\":\"" + ts + "\"}";
+      } else if (pm == 3) {
+        body = "{\"med_alarm_active\":false,\"med_overdue_alert\":true}";
+      }
+      if (body.length() > 0 && patchStatus(body) && pendingMed == pm) pendingMed = 0;
+    }
+
+    // 3. ambil jadwal
+    if (firstFetch || millis() - lastFetch >= SCHEDULE_REFRESH_MS) {
+      fetchSchedules();
+      lastFetch = millis();
+      firstFetch = false;
+    }
+
+    // 4. heartbeat
+    if (firstBeat || millis() - lastBeat >= HEARTBEAT_MS) {
+      String ts = isoNow();
+      if (ts.length() > 0) {
+        // battery_percent 100 = penanda USB (belum ada baterai)
+        String body = "{\"is_online\":true,\"battery_percent\":100,\"last_heartbeat_at\":\"" + ts + "\"}";
+        patchStatus(body);
+        firstBeat = false;
+      }
+      lastBeat = millis();
+    }
+
+    vTaskDelay(200 / portTICK_PERIOD_MS);
+  }
+}
+
+// ---------- alarm obat ----------
+bool alarmActive = false;
+bool overdueFlag = false;
+unsigned long alarmStart = 0;
+long lastTriggerKey = -1;
+
+void handleMedAlarm() {
+  static unsigned long lastCheck = 0;
+  static bool lastPressed = false;
+  unsigned long now = millis();
+
+  // tombol konfirmasi (aktif LOW)
+  bool pressed = (digitalRead(PIN_BUTTON) == LOW);
+  bool edge = pressed && !lastPressed;
+  lastPressed = pressed;
+
+  if (edge) {
+    if (alarmActive) {
+      alarmActive = false;
+      overdueFlag = false;
+      digitalWrite(PIN_BUZZER, LOW);
+      pendingMed = 2;
+      Serial.println("Obat dikonfirmasi. Alarm berhenti.");
+    } else if (overdueFlag) {
+      overdueFlag = false;
+      pendingMed = 2;
+      Serial.println("Konfirmasi terlambat diterima.");
+    }
+  }
+
+  if (alarmActive) {
+    if (now - alarmStart >= ALARM_TIMEOUT_MS) {
+      alarmActive = false;
+      overdueFlag = true;
+      digitalWrite(PIN_BUZZER, LOW);
+      pendingMed = 3;
+      Serial.println("5 menit tanpa respon. Kirim peringatan terlambat.");
+    } else {
+      // bunyi 300 ms, diam 700 ms
+      bool on = ((now - alarmStart) % 1000) < 300;
+      digitalWrite(PIN_BUZZER, on ? HIGH : LOW);
+    }
+    return;
+  }
+
+  // cek jadwal sekali per detik
+  if (now - lastCheck < 1000) return;
+  lastCheck = now;
+
+  struct tm t;
+  if (!getLocalTime(&t, 0)) return;
+  if (t.tm_year + 1900 < 2024) return;  // waktu belum sinkron
+
+  long key = (long)t.tm_year * 527040L + (long)t.tm_yday * 1440L + t.tm_hour * 60L + t.tm_min;
+  int n = schedCount;
+  for (int i = 0; i < n; i++) {
+    if (schedHour[i] == t.tm_hour && schedMin[i] == t.tm_min && key != lastTriggerKey) {
+      lastTriggerKey = key;
+      alarmActive = true;
+      alarmStart = now;
+      overdueFlag = false;
+      pendingMed = 1;
+      Serial.printf("ALARM OBAT %02d:%02d\n", t.tm_hour, t.tm_min);
+      break;
+    }
+  }
+}
+
+// ---------- setup / loop ----------
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+
+  Wire.begin(PIN_SDA, PIN_SCL);
+
+  Serial.println("Scan I2C...");
+  int found = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("  ketemu alat di 0x%02X\n", addr);
+      found++;
+      if (addr == 0x68 || addr == 0x69) MPU_ADDR = addr;
+    }
+  }
+  if (found == 0) Serial.println("  tidak ada alat I2C sama sekali");
+
+  mpuWrite(0x6B, 0x00);  // bangunkan MPU6050
+  mpuWrite(0x1C, 0x10);  // rentang +-8G
+
+  float ax, ay, az;
+  if (!readAccel(ax, ay, az)) {
+    Serial.println("MPU6050 tidak terbaca. Cek kabel SDA/SCL/VCC/GND.");
+    beepTimes(5, 80, 80);
+  } else {
+    Serial.printf("MPU6050 OK (alamat 0x%02X)\n", MPU_ADDR);
+  }
+
+  Serial.printf("Konek WiFi %s", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("WiFi OK, IP: ");
+    Serial.println(WiFi.localIP());
+    configTime(TZ_OFFSET_SEC, 0, "pool.ntp.org", "time.google.com");
+    beep(150);  // 1 bip = WiFi konek
+  } else {
+    Serial.println("WiFi gagal. Task jaringan tetap coba lagi.");
+    configTime(TZ_OFFSET_SEC, 0, "pool.ntp.org", "time.google.com");
+    beepTimes(2, 150, 100);
+  }
+
+  calibrateUpright();
+
+  xTaskCreatePinnedToCore(netTask, "net", 8192, NULL, 1, NULL, 0);
+  Serial.println("Siap.");
+}
+
+void loop() {
+  static unsigned long lastSample = 0;
+  static unsigned long impactAt = 0;
+  static unsigned long lastFall = 0;
+  static bool settling = false;
+
+  handleMedAlarm();  // jalan terus, tidak terhalang deteksi jatuh
+
+  unsigned long now = millis();
+  if (now - lastSample < SAMPLE_MS) return;
+  lastSample = now;
+
+  float ax, ay, az;
+  if (!readAccel(ax, ay, az)) return;
+  float svm = sqrtf(ax * ax + ay * ay + az * az);
+
+  if (!settling) {
+    if (svm > IMPACT_G && (lastFall == 0 || now - lastFall > COOLDOWN_MS)) {
+      settling = true;
+      impactAt = now;
+      Serial.printf("Benturan! SVM=%.2fG\n", svm);
+    }
+  } else if (now - impactAt >= SETTLE_MS) {
+    settling = false;
+    float angle = tiltAngleDeg(ax, ay, az);
+    Serial.printf("Cek miring: %.0f derajat\n", angle);
+
+    if (!REQUIRE_TILT || angle > TILT_DEG) {
+      Serial.println("JATUH TERDETEKSI");
+      lastFall = now;
+      fallPending = true;
+      beepTimes(3, 150, 100);
+    } else {
+      Serial.println("Bukan jatuh (masih tegak).");
+    }
+  }
+}
+*/
