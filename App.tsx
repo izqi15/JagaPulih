@@ -14,7 +14,10 @@ import {
   Easing,
   KeyboardAvoidingView,
   Platform,
+  AppState,
+  Vibration,
 } from 'react-native';
+import * as Notifications from 'expo-notifications';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase, DEVICE_ID } from './src/supabaseClient';
@@ -62,6 +65,34 @@ const C = {
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
+// ---------- notifikasi ----------
+const NOTIF_VISIBLE_MS = 10000; // notifikasi / banner tampil 10 detik
+const ALERT_CHANNEL = 'alerts';
+
+// Saat app terbuka: tanpa banner sistem (diganti banner di dalam app), tetap bunyi.
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: false,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: false,
+  }),
+});
+
+type AlertKind = 'fall' | 'late';
+type Banner = { kind: AlertKind; title: string; body: string };
+
+const ALERT_TEXT: Record<AlertKind, { title: string; body: string }> = {
+  fall: {
+    title: 'Peringatan: pasien terdeteksi jatuh',
+    body: 'Sensor mendeteksi potensi jatuh. Segera periksa kondisi pasien.',
+  },
+  late: {
+    title: 'Obat belum diminum',
+    body: 'Alarm obat sudah lewat 5 menit tanpa konfirmasi dari pasien.',
+  },
+};
+
 export default function App() {
   const [tab, setTab] = useState<Tab>('home');
   const [status, setStatus] = useState<DeviceStatus | null>(null);
@@ -70,6 +101,72 @@ export default function App() {
   const [hour, setHour] = useState('08');
   const [minute, setMinute] = useState('00');
   const [refreshing, setRefreshing] = useState(false);
+  const [banner, setBanner] = useState<Banner | null>(null);
+
+  // status sebelumnya (null = belum diketahui). Notifikasi hanya saat berubah false -> true.
+  const prevFall = useRef<boolean | null>(null);
+  const prevLate = useRef<boolean | null>(null);
+  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ---------- notifikasi ----------
+  useEffect(() => {
+    (async () => {
+      if (Platform.OS === 'android') {
+        await Notifications.setNotificationChannelAsync(ALERT_CHANNEL, {
+          name: 'Peringatan pasien',
+          importance: Notifications.AndroidImportance.MAX,
+          vibrationPattern: [0, 400, 200, 400],
+          lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+        });
+      }
+      const cur = await Notifications.getPermissionsAsync();
+      if (!cur.granted) await Notifications.requestPermissionsAsync();
+    })().catch(() => {});
+  }, []);
+
+  const notify = useCallback(async (kind: AlertKind) => {
+    const { title, body } = ALERT_TEXT[kind];
+
+    // 1) banner di dalam app, 10 detik
+    setBanner({ kind, title, body });
+    if (bannerTimer.current) clearTimeout(bannerTimer.current);
+    bannerTimer.current = setTimeout(() => setBanner(null), NOTIF_VISIBLE_MS);
+    if (AppState.currentState === 'active') Vibration.vibrate([0, 400, 200, 400]);
+
+    // 2) notifikasi sistem (identifier tetap = tidak menumpuk), hilang otomatis 10 detik
+    try {
+      const id = await Notifications.scheduleNotificationAsync({
+        identifier: `jagapulih-${kind}`,
+        content: {
+          title,
+          body,
+          sound: true,
+          priority: Notifications.AndroidNotificationPriority.MAX,
+        },
+        trigger: Platform.OS === 'android' ? { channelId: ALERT_CHANNEL } : null,
+      });
+      setTimeout(() => {
+        Notifications.dismissNotificationAsync(id).catch(() => {});
+      }, NOTIF_VISIBLE_MS);
+    } catch {
+      // izin notifikasi ditolak: banner di dalam app tetap tampil
+    }
+  }, []);
+
+  // Dipanggil tiap status baru masuk (realtime atau muat ulang). Aman dipanggil berulang.
+  const checkTransitions = useCallback(
+    (row: DeviceStatus) => {
+      const fall = Boolean(row.fall_detected);
+      const late = Boolean(row.med_overdue_alert);
+
+      if (prevFall.current === false && fall) notify('fall');
+      if (prevLate.current === false && late) notify('late');
+
+      prevFall.current = fall;
+      prevLate.current = late;
+    },
+    [notify]
+  );
 
   // ---------- data ----------
   const loadData = useCallback(async () => {
@@ -80,7 +177,10 @@ export default function App() {
       .select('*')
       .eq('device_id', DEVICE_ID)
       .single();
-    if (dev) setStatus(dev as DeviceStatus);
+    if (dev) {
+      setStatus(dev as DeviceStatus);
+      checkTransitions(dev as DeviceStatus);
+    }
 
     const { data: sched } = await supabase
       .from('medication_schedules')
@@ -89,7 +189,7 @@ export default function App() {
       .order('hour', { ascending: true })
       .order('minute', { ascending: true });
     if (sched) setSchedules(sched as MedicationSchedule[]);
-  }, []);
+  }, [checkTransitions]);
 
   useEffect(() => {
     loadData();
@@ -99,8 +199,21 @@ export default function App() {
       .channel('jagapulih-realtime')
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'device_status' },
-        () => loadData()
+        {
+          event: '*',
+          schema: 'public',
+          table: 'device_status',
+          filter: `device_id=eq.${DEVICE_ID}`,
+        },
+        (payload) => {
+          const row = payload.new as DeviceStatus | undefined;
+          if (row && row.device_id === DEVICE_ID) {
+            setStatus(row);
+            checkTransitions(row);
+          } else {
+            loadData();
+          }
+        }
       )
       .on(
         'postgres_changes',
@@ -112,7 +225,7 @@ export default function App() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [loadData]);
+  }, [loadData, checkTransitions]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -508,6 +621,21 @@ export default function App() {
   return (
     <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       <StatusBar barStyle="dark-content" />
+
+      {banner && (
+        <TouchableOpacity
+          activeOpacity={0.9}
+          onPress={() => setBanner(null)}
+          style={[
+            styles.banner,
+            banner.kind === 'fall' ? styles.bannerFall : styles.bannerLate,
+            { top: (Platform.OS === 'android' ? StatusBar.currentHeight ?? 24 : 52) + 8 },
+          ]}
+        >
+          <Text style={styles.bannerTitle}>{banner.title}</Text>
+          <Text style={styles.bannerBody}>{banner.body}</Text>
+        </TouchableOpacity>
+      )}
       {Header}
 
       <View style={{ flex: 1 }}>
@@ -526,6 +654,24 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  banner: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    zIndex: 50,
+    elevation: 12,
+    borderRadius: 16,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    shadowColor: '#000',
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+  },
+  bannerFall: { backgroundColor: C.alert },
+  bannerLate: { backgroundColor: C.amber },
+  bannerTitle: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  bannerBody: { color: '#FFFFFF', fontSize: 13, marginTop: 3, lineHeight: 18 },
   container: {
     flex: 1,
     backgroundColor: C.bg,
