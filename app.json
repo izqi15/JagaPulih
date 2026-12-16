@@ -20,6 +20,12 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "36829580-ecbe-4967-96ef-a88e4831b1a5"
+      }
+    },
+    "owner": "haidarhws-team"
   }
 }

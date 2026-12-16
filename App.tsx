@@ -17,7 +17,9 @@ import {
   AppState,
   Vibration,
 } from 'react-native';
+import * as Device from 'expo-device';
 import * as Notifications from 'expo-notifications';
+import Constants from 'expo-constants';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { supabase, DEVICE_ID } from './src/supabaseClient';
@@ -79,6 +81,50 @@ Notifications.setNotificationHandler({
   }),
 });
 
+async function registerForPushNotificationsAsync() {
+  if (!Device.isDevice) {
+    Alert.alert('Debug 1', 'Terdeteksi bukan perangkat fisik.');
+    return;
+  }
+
+  const { status: existingStatus } = await Notifications.getPermissionsAsync();
+  let finalStatus = existingStatus;
+  if (existingStatus !== 'granted') {
+    const { status } = await Notifications.requestPermissionsAsync();
+    finalStatus = status;
+  }
+  if (finalStatus !== 'granted') {
+    Alert.alert('Debug 2', 'Izin notifikasi ditolak: ' + finalStatus);
+    return;
+  }
+
+  const projectId =
+    Constants?.expoConfig?.extra?.eas?.projectId ??
+    Constants?.easConfig?.projectId ??
+    '36829580-ecbe-4967-96ef-a88e4831b1a5';
+
+  try {
+    const token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
+    if (!supabase) {
+      Alert.alert('Debug 3', 'Koneksi supabase null');
+      return;
+    }
+
+    const { error } = await supabase
+      .from('device_tokens')
+      .upsert({ token: token }, { onConflict: 'token' });
+
+    if (error) {
+      Alert.alert('Error Supabase', error.message);
+    } else {
+      Alert.alert('Berhasil!', 'Token tersimpan: ' + token);
+    }
+    return token;
+  } catch (err: any) {
+    Alert.alert('Error Expo Token', String(err?.message ?? err));
+  }
+}
+
 type AlertKind = 'fall' | 'late';
 type Banner = { kind: AlertKind; title: string; body: string };
 
@@ -108,7 +154,7 @@ export default function App() {
   const prevLate = useRef<boolean | null>(null);
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // ---------- notifikasi ----------
+  // ---------- notifikasi & push token ----------
   useEffect(() => {
     (async () => {
       if (Platform.OS === 'android') {
@@ -119,9 +165,8 @@ export default function App() {
           lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
         });
       }
-      const cur = await Notifications.getPermissionsAsync();
-      if (!cur.granted) await Notifications.requestPermissionsAsync();
-    })().catch(() => {});
+      await registerForPushNotificationsAsync();
+    })().catch(() => { });
   }, []);
 
   const notify = useCallback(async (kind: AlertKind) => {
@@ -146,7 +191,7 @@ export default function App() {
         trigger: Platform.OS === 'android' ? { channelId: ALERT_CHANNEL } : null,
       });
       setTimeout(() => {
-        Notifications.dismissNotificationAsync(id).catch(() => {});
+        Notifications.dismissNotificationAsync(id).catch(() => { });
       }, NOTIF_VISIBLE_MS);
     } catch {
       // izin notifikasi ditolak: banner di dalam app tetap tampil
